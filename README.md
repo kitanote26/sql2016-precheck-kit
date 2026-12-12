@@ -1,4 +1,4 @@
-# SQL Server 2016 移行前チェックキット（v0.4・無料／MITライセンス）
+# SQL Server 2016 移行前チェックキット（v0.5・無料／MITライセンス）
 
 SQL Server 2016 の延長サポートは 2026年7月14日に終了しました。
 このキットは、移行作業の前に「何が移行の障害になりそうか」を読み取りだけで洗い出す T-SQL スクリプト集です。
@@ -19,6 +19,8 @@ https://zenn.dev/kitanote/books/55a0350ad22f06
 | 04_logins_jobs_dependencies.sql | DBのバックアップだけでは移らないもの（ログイン、ジョブ、リンクサーバー、DBメール、資格情報、孤立ユーザー） |
 | 90_create_test_db.sql | 動作確認用に「わざと問題のある」テストDBを作る（検証環境専用） |
 | 91_drop_test_db.sql | テストDBの片付け |
+| tests/run_tests.cmd・run_tests.ps1 | 自動テスト（90でテストDB作成 → 01〜04をsqlcmdで実行 → 期待する指摘が出たか判定 → 91で片付け） |
+| docs/verification-log.md | 実機での検証ログ（SQL Server 2016 SP1 / 2025） |
 
 ## 使い方
 
@@ -27,16 +29,35 @@ https://zenn.dev/kitanote/books/55a0350ad22f06
 3. 結果グリッドの **[指摘事項]／[メモ]** 列を見る。空欄なら、その項目については指摘なし。ただし最後に「警告：検査できなかったDB」が出ていたら、そのDBは検査されていません
 4. 結果は、グリッドを右クリック →「結果に名前を付けて保存」で CSV にできる
 
+sqlcmd でも実行できます（v0.5 から、SSMS と同じ結果になるようスクリプト側で SET オプションをそろえています）。
+
+```
+sqlcmd -S サーバー名 -E -f i:65001,o:65001 -W -s "|" -i 02_database_inventory.sql -o 02_result.txt
+```
+
 ## 安全性
 
 - 01〜04 は **読み取りのみ** です。設定・データ・オブジェクトは一切変更しません
-  （一時テーブル #xxx を tempdb に作り、最後に削除します）
+  （一時テーブル #xxx を tempdb に作り、最後に削除します。02 は DBCC DBINFO / DBCC LOGINFO（いずれも読み取り）を使います。AUTO_CLOSE が ON のDBは、情報取得のため一時的に開かれます）
 - 90・91 は検証環境専用です。本番では実行しないでください
 
 ## 対応バージョン
 
-- SQL Server 2016 SP2 以降（2017／2019／2022／2025 でも動作）
-- 2016 SP1 以前では、VLF数（sys.dm_db_log_info）の項目がエラーになり、最終CHECKDBは全DBが「要対処」と表示されます
+- SQL Server 2016 以降（2017／2019／2022／2025 でも動作）
+- 実機で確認済み：**SQL Server 2016 SP1（13.0.4001、LocalDB / Express）** と **SQL Server 2025（17.0.1000、Developer）**。詳細は [検証ログ](docs/verification-log.md)
+- 2016 SP2 未満では VLF数と最終CHECKDB日時を DBCC LOGINFO / DBCC DBINFO で代わりに取得します
+- LocalDB では、サービス情報と非推奨機能のパフォーマンスカウンタが取得できません（その旨を結果に表示します）
+
+## 自動テスト（検証環境専用）
+
+テストDB `PrecheckTest` を作成・削除します。本番では実行しないでください。
+
+```
+tests\run_tests.cmd "(localdb)\MSSQLLocalDB" 2016localdb
+tests\run_tests.cmd "localhost" 2025
+```
+
+`tests\out\<ラベル>\test_result.md` に確認項目ごとの OK／NG が出ます。NG が1件でもあれば終了コード 1 です。
 
 ## 免責
 
@@ -44,8 +65,14 @@ https://zenn.dev/kitanote/books/55a0350ad22f06
 必ず本番の前に、検証環境で動作を確認してください。
 
 ## 更新履歴
+- v0.5: SQL Server 2016 SP1 実機で検証し、見つかった不具合を修正。
+  - sqlcmd から実行すると 04 がエラーで止まる（sqlcmd の既定が QUOTED_IDENTIFIER OFF のため）→ 各スクリプトで SET オプションを明示
+  - 2016 SP2 未満で 02 の VLF数がエラーになり、CHECKDB日時と「検査できなかったDB」まで出なくなる → DBCC LOGINFO / DBCC DBINFO で代替
+  - AUTO_CLOSE が ON で閉じているDBの照合順序が NULL になり、照合順序の不一致を見逃す → DBの中で取り直す
+  - LocalDB 等で非推奨機能のカウンタが取れないとき、黙って空になる → 警告を表示
+  - 自動テスト（tests/）と検証ログ（docs/verification-log.md）を追加
 - v0.2: 03 のコード検査で、DBと tempdb の照合順序が異なる場合に検査が静かにスキップされる不具合を修正。検査できなかったDBは「警告」として結果に表示されます。
 - v0.2: 04 のサーバーレベル一覧（UNION ALL）で、日本語環境の照合順序衝突によりエラーになる不具合を修正。
 - v0.4: オフライン・アクセス権なしのDBも警告に出すよう修正。2TB超のDBでの桁あふれを修正。sa を移行指摘から除外。孤立ユーザーの判定をSQL認証ユーザーに限定(誤検知対策)。
 - v0.3: 02 の指摘事項を1行ずつ展開した結果(1b)を追加。照合順序の比較でエラーになる不具合を修正。
-- 動作確認: SQL Server 2025 (17.0) + SSMS 22 で 01〜04 が完走し、テストDBに仕込んだ問題を検出することを確認。SQL Server 2016 実機での確認はこれから。
+- 動作確認: SQL Server 2025 (17.0) + SSMS 22 で 01〜04 が完走し、テストDBに仕込んだ問題を検出することを確認。（v0.4 時点。2016 実機での確認は v0.5 で実施）

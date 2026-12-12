@@ -11,6 +11,10 @@
            起動直後だと 0 が多くなるので、通常業務を数日回したあとに実行してください。
 ============================================================================*/
 SET NOCOUNT ON;
+-- sqlcmd など SSMS 以外から実行しても同じ結果になるよう、SSMS と同じ SET オプションにそろえる
+-- (sqlcmd の既定は QUOTED_IDENTIFIER OFF で、FOR XML の .value() などがエラーになるため)
+SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON;
+SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON;
 
 PRINT N'=== 1. 起動以降に実際に使われた非推奨機能（パフォーマンスカウンタ） ===';
 SELECT
@@ -20,6 +24,8 @@ FROM sys.dm_os_performance_counters
 WHERE object_name LIKE N'%:Deprecated Features%'
   AND cntr_value > 0
 ORDER BY cntr_value DESC;
+IF NOT EXISTS (SELECT 1 FROM sys.dm_os_performance_counters WHERE object_name LIKE N'%:Deprecated Features%')
+    PRINT N'警告：非推奨機能のパフォーマンスカウンタを取得できません（LocalDB やカウンタ無効の環境）。1. の結果は空でも「使用なし」とは言えません。2. のコード検査の結果で判断してください。';
 
 PRINT N'=== 2. 全ユーザーDBのコードに含まれる要注意パターン ===';
 IF OBJECT_ID('tempdb..#patterns') IS NOT NULL DROP TABLE #patterns;

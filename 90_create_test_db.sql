@@ -7,6 +7,10 @@
   片付け   : 91_drop_test_db.sql
 ============================================================================*/
 SET NOCOUNT ON;
+-- sqlcmd など SSMS 以外から実行しても同じ結果になるよう、SSMS と同じ SET オプションにそろえる
+-- (sqlcmd の既定は QUOTED_IDENTIFIER OFF で、FOR XML の .value() などがエラーになるため)
+SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON;
+SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON;
 USE master;
 
 IF DB_ID(N'PrecheckTest') IS NOT NULL
@@ -21,9 +25,11 @@ CREATE DATABASE PrecheckTest
 ALTER DATABASE PrecheckTest MODIFY FILE (NAME = N'PrecheckTest',     FILEGROWTH = 10%);
 ALTER DATABASE PrecheckTest MODIFY FILE (NAME = N'PrecheckTest_log', FILEGROWTH = 1MB);
 
--- 古い互換性レベル、自動圧縮ON、ページ検証をTORN_PAGEに、完全復旧モデル（ログバックアップなし）
+-- 古い互換性レベル、自動圧縮・自動クローズON、ページ検証をTORN_PAGEに、完全復旧モデル（ログバックアップなし）
 ALTER DATABASE PrecheckTest SET COMPATIBILITY_LEVEL = 110;
 ALTER DATABASE PrecheckTest SET AUTO_SHRINK ON;
+-- 自動クローズON（Express/LocalDBの既定）。閉じたDBは sys.databases の照合順序が NULL になるため、その対策の確認用
+ALTER DATABASE PrecheckTest SET AUTO_CLOSE ON;
 ALTER DATABASE PrecheckTest SET PAGE_VERIFY TORN_PAGE_DETECTION;
 ALTER DATABASE PrecheckTest SET RECOVERY FULL;
 GO

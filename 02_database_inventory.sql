@@ -7,8 +7,83 @@
   影響   : 読み取りのみ
 ============================================================================*/
 SET NOCOUNT ON;
+-- sqlcmd など SSMS 以外から実行しても同じ結果になるよう、SSMS と同じ SET オプションにそろえる
+-- (sqlcmd の既定は QUOTED_IDENTIFIER OFF で、FOR XML の .value() などがエラーになるため)
+SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON;
+SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON;
 
 DECLARE @server_collation sysname = CAST(SERVERPROPERTY('Collation') AS sysname);
+
+-- ---------------------------------------------------------------------------
+-- DBごとに中に入って取る情報（照合順序・最終CHECKDB・VLF数）を先に集める
+--  * AUTO_CLOSE が ON で閉じているDBは sys.databases の collation_name が NULL になる
+--    （Express/LocalDB では AUTO_CLOSE ON が既定）。DBの中で取り直す
+--  * LastGoodCheckDbTime と sys.dm_db_log_info は 2016 SP2 以降にしかないので、
+--    それより前は DBCC DBINFO / DBCC LOGINFO で代わりに取る
+-- ---------------------------------------------------------------------------
+DECLARE @has_log_info bit = CASE WHEN EXISTS (SELECT 1 FROM sys.all_objects
+                                  WHERE name = N'dm_db_log_info' AND schema_id = SCHEMA_ID(N'sys')) THEN 1 ELSE 0 END;
+IF OBJECT_ID('tempdb..#perdb')   IS NOT NULL DROP TABLE #perdb;
+IF OBJECT_ID('tempdb..#skipped') IS NOT NULL DROP TABLE #skipped;
+IF OBJECT_ID('tempdb..#dbinfo')  IS NOT NULL DROP TABLE #dbinfo;
+IF OBJECT_ID('tempdb..#loginfo') IS NOT NULL DROP TABLE #loginfo;
+CREATE TABLE #perdb   (database_id int PRIMARY KEY, collation sysname NULL, last_good datetime NULL, vlf int NULL);
+CREATE TABLE #skipped (db_name sysname, reason nvarchar(2000));
+CREATE TABLE #dbinfo  (ParentObject nvarchar(255), [Object] nvarchar(255), Field nvarchar(255), [Value] nvarchar(255));
+CREATE TABLE #loginfo (RecoveryUnitId int, FileId int, FileSize bigint, StartOffset bigint, FSeqNo int,
+                       [Status] int, Parity int, CreateLSN numeric(25,0));
+
+INSERT INTO #skipped
+SELECT name,
+       CASE WHEN state <> 0 THEN N'DBが ' + state_desc COLLATE DATABASE_DEFAULT + N' のため検査不可'
+            ELSE N'このログインにDBへのアクセス権がないため検査不可' END
+FROM sys.databases
+WHERE database_id > 4 AND (state <> 0 OR HAS_DBACCESS(name) = 0);
+
+DECLARE @pd_id int, @pd_name sysname, @pd_sql nvarchar(max);
+DECLARE pd_cur CURSOR LOCAL FAST_FORWARD FOR
+    SELECT database_id, name FROM sys.databases
+    WHERE database_id > 4 AND state = 0 AND HAS_DBACCESS(name) = 1;
+OPEN pd_cur;
+FETCH NEXT FROM pd_cur INTO @pd_id, @pd_name;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    BEGIN TRY
+        -- 照合順序：DBの中で取ると AUTO_CLOSE で閉じていたDBでも値が入る
+        SET @pd_sql = N'USE ' + QUOTENAME(@pd_name) + N';
+            INSERT INTO #perdb (database_id, collation)
+            SELECT DB_ID(), CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), ''Collation''));';
+        EXEC sys.sp_executesql @pd_sql;
+
+        -- 最終CHECKDB成功日時：全バージョンで使える DBCC DBINFO から取る（読み取りのみ）
+        TRUNCATE TABLE #dbinfo;
+        SET @pd_sql = N'DBCC DBINFO(' + QUOTENAME(@pd_name, '''') + N') WITH TABLERESULTS, NO_INFOMSGS';
+        INSERT INTO #dbinfo EXEC (@pd_sql);
+        UPDATE #perdb SET last_good = (SELECT MAX(TRY_CONVERT(datetime, [Value])) FROM #dbinfo
+                                       WHERE Field = N'dbi_dbccLastKnownGood')
+        WHERE database_id = @pd_id;
+
+        -- VLF数
+        IF @has_log_info = 1
+        BEGIN
+            SET @pd_sql = N'UPDATE #perdb SET vlf = (SELECT COUNT(*) FROM sys.dm_db_log_info(@id)) WHERE database_id = @id;';
+            EXEC sys.sp_executesql @pd_sql, N'@id int', @id = @pd_id;
+        END
+        ELSE
+        BEGIN
+            TRUNCATE TABLE #loginfo;
+            SET @pd_sql = N'USE ' + QUOTENAME(@pd_name) + N'; DBCC LOGINFO WITH NO_INFOMSGS;';
+            INSERT INTO #loginfo EXEC (@pd_sql);
+            UPDATE #perdb SET vlf = (SELECT COUNT(*) FROM #loginfo) WHERE database_id = @pd_id;
+        END
+    END TRY
+    BEGIN CATCH
+        INSERT INTO #skipped VALUES (@pd_name, N'DB内の情報取得に失敗：' + ERROR_MESSAGE());
+    END CATCH;
+    FETCH NEXT FROM pd_cur INTO @pd_id, @pd_name;
+END
+CLOSE pd_cur;
+DEALLOCATE pd_cur;
 
 PRINT N'=== 1. データベース一覧と注意点 ===';
 ;WITH sizes AS (
@@ -33,7 +108,7 @@ SELECT
     d.state_desc                             AS [状態],
     d.compatibility_level                    AS [互換性レベル],
     d.recovery_model_desc                    AS [復旧モデル],
-    d.collation_name                         AS [照合順序],
+    COALESCE(d.collation_name COLLATE DATABASE_DEFAULT, pd.collation COLLATE DATABASE_DEFAULT)                         AS [照合順序],
     SUSER_SNAME(d.owner_sid)                 AS [所有者],
     d.page_verify_option_desc                AS [ページ検証],
     s.data_mb                                AS [データMB],
@@ -48,7 +123,7 @@ SELECT
     LTRIM(
         CASE WHEN d.compatibility_level < 130
              THEN N'【互換性】130未満。移行先で上げる際はクエリ性能の検証が必要。' ELSE N'' END +
-        CASE WHEN d.collation_name COLLATE DATABASE_DEFAULT <> @server_collation COLLATE DATABASE_DEFAULT
+        CASE WHEN COALESCE(d.collation_name COLLATE DATABASE_DEFAULT, pd.collation COLLATE DATABASE_DEFAULT) COLLATE DATABASE_DEFAULT <> @server_collation COLLATE DATABASE_DEFAULT
              THEN N'【照合順序】サーバーと不一致。tempdbとの結合で照合順序エラーの可能性。' ELSE N'' END +
         CASE WHEN SUSER_SNAME(d.owner_sid) IS NULL
              THEN N'【所有者】所有者のログインが存在しない（孤立）。' ELSE N'' END +
@@ -70,6 +145,7 @@ SELECT
 FROM sys.databases d
 LEFT JOIN sizes s       ON s.database_id = d.database_id
 LEFT JOIN last_backup b ON b.database_name = d.name
+LEFT JOIN #perdb pd      ON pd.database_id = d.database_id
 WHERE d.database_id > 4          -- システムDB（master, tempdb, model, msdb）は除外
 ORDER BY d.name;
 
@@ -83,9 +159,10 @@ PRINT N'=== 1b. 指摘事項を1行ずつに展開（上の表の指摘事項は
 SELECT d.name AS [DB名], f.finding AS [指摘事項]
 FROM sys.databases d
 LEFT JOIN last_backup b ON b.database_name = d.name
+LEFT JOIN #perdb pd ON pd.database_id = d.database_id
 CROSS APPLY (VALUES
     (CASE WHEN d.compatibility_level < 130 THEN N'【互換性】' + CAST(d.compatibility_level AS nvarchar(5)) + N'。130未満。移行先で上げる際はクエリ性能の検証が必要。' END),
-    (CASE WHEN d.collation_name COLLATE DATABASE_DEFAULT <> @server_collation COLLATE DATABASE_DEFAULT THEN N'【照合順序】' + CONVERT(nvarchar(128), d.collation_name) COLLATE DATABASE_DEFAULT + N'。サーバー(' + CONVERT(nvarchar(128), @server_collation) COLLATE DATABASE_DEFAULT + N')と不一致。tempdbとの結合で照合順序エラーの可能性。' END),
+    (CASE WHEN COALESCE(d.collation_name COLLATE DATABASE_DEFAULT, pd.collation COLLATE DATABASE_DEFAULT) COLLATE DATABASE_DEFAULT <> @server_collation COLLATE DATABASE_DEFAULT THEN N'【照合順序】' + CONVERT(nvarchar(128), COALESCE(d.collation_name COLLATE DATABASE_DEFAULT, pd.collation COLLATE DATABASE_DEFAULT)) COLLATE DATABASE_DEFAULT + N'。サーバー(' + CONVERT(nvarchar(128), @server_collation) COLLATE DATABASE_DEFAULT + N')と不一致。tempdbとの結合で照合順序エラーの可能性。' END),
     (CASE WHEN SUSER_SNAME(d.owner_sid) IS NULL THEN N'【所有者】所有者のログインが存在しない（孤立）。' END),
     (CASE WHEN d.page_verify_option_desc <> N'CHECKSUM' THEN N'【ページ検証】' + CONVERT(nvarchar(60), d.page_verify_option_desc) COLLATE DATABASE_DEFAULT + N'。CHECKSUMでない。' END),
     (CASE WHEN d.recovery_model_desc = N'FULL' AND b.last_log IS NULL THEN N'【ログ】完全復旧モデルなのにログバックアップ履歴なし（ログ肥大の原因）。' END),
@@ -121,39 +198,43 @@ WHERE mf.database_id > 4
 ORDER BY [DB名], mf.type, mf.file_id;
 
 PRINT N'=== 3. ログのVLF数（多すぎると起動・復旧が遅くなる） ===';
--- sys.dm_db_log_info は 2016 SP2 以降。それ以前は DBCC LOGINFO で個別に確認してください。
+-- 2016 SP2 以降は sys.dm_db_log_info、それより前は DBCC LOGINFO で数えた値
 SELECT
     d.name                                   AS [DB名],
-    COUNT(li.database_id)                    AS [VLF数],
-    CASE WHEN COUNT(li.database_id) > 1000 THEN N'要対処：VLFが多すぎる'
-         WHEN COUNT(li.database_id) > 300  THEN N'要確認：VLFがやや多い'
+    pd.vlf                                   AS [VLF数],
+    CASE WHEN pd.vlf > 1000 THEN N'要対処：VLFが多すぎる'
+         WHEN pd.vlf > 300  THEN N'要確認：VLFがやや多い'
          ELSE N'' END                        AS [メモ]
 FROM sys.databases d
-CROSS APPLY sys.dm_db_log_info(d.database_id) li
-WHERE d.database_id > 4 AND d.state = 0
-GROUP BY d.name
-ORDER BY [VLF数] DESC;
+JOIN #perdb pd ON pd.database_id = d.database_id
+WHERE pd.vlf IS NOT NULL
+ORDER BY pd.vlf DESC;
 
 PRINT N'=== 4. 最後に整合性チェック(DBCC CHECKDB)が正常終了した日時 ===';
--- LastGoodCheckDbTime は 2016 SP2 以降。それより前は NULL が返り、全DBが「要対処」と表示されるので注意。未実行の場合は 1900-01-01 が返る。
+-- DBCC DBINFO の dbi_dbccLastKnownGood から取得（2016 SP2 未満でも取れる）。未実行は 1900-01-01。
 SELECT
     d.name                                   AS [DB名],
-    NULLIF(c.last_good, '19000101')          AS [最終CHECKDB成功],
+    NULLIF(pd.last_good, '19000101')         AS [最終CHECKDB成功],
     CASE
-        WHEN c.last_good IS NULL OR c.last_good < '19010101'
+        WHEN pd.last_good IS NULL OR pd.last_good < '19010101'
             THEN N'要対処：CHECKDBの実行記録なし。移行前に必ず実行を'
-        WHEN c.last_good < DATEADD(DAY, -30, GETDATE())
+        WHEN pd.last_good < DATEADD(DAY, -30, GETDATE())
             THEN N'要確認：30日以上CHECKDBなし'
         ELSE N''
     END                                      AS [メモ]
 FROM sys.databases d
-CROSS APPLY (SELECT CAST(DATABASEPROPERTYEX(d.name, 'LastGoodCheckDbTime') AS datetime) AS last_good) c
-WHERE d.database_id > 4 AND d.state = 0
+JOIN #perdb pd ON pd.database_id = d.database_id
 ORDER BY d.name;
 
-PRINT N'=== 警告：検査できなかったDB（VLF数・CHECKDB日時は下記DBを含みません） ===';
-SELECT name AS [DB名],
-       CASE WHEN state <> 0 THEN N'DBが ' + state_desc COLLATE DATABASE_DEFAULT + N' のため検査不可'
-            ELSE N'このログインにDBへのアクセス権がないため検査不可' END AS [理由]
-FROM sys.databases
-WHERE database_id > 4 AND (state <> 0 OR HAS_DBACCESS(name) = 0);
+IF EXISTS (SELECT 1 FROM #skipped)
+BEGIN
+    PRINT N'=== 警告：検査できなかったDB（照合順序・VLF数・CHECKDB日時は下記DBを含みません） ===';
+    SELECT db_name AS [DB名], reason AS [理由] FROM #skipped;
+END
+ELSE
+    PRINT N'全DBを検査しました（スキップなし）。';
+
+DROP TABLE #perdb;
+DROP TABLE #skipped;
+DROP TABLE #dbinfo;
+DROP TABLE #loginfo;

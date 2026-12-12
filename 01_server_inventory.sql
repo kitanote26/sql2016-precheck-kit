@@ -2,11 +2,15 @@
   01_server_inventory.sql
   SQL Server 移行前チェックキット - サーバー全体の棚卸し
 
-  対象   : SQL Server 2016 以降（2016 SP2 以上を推奨）
+  対象   : SQL Server 2016 以降（2016 SP1 と 2025 で実機確認済み）
   権限   : VIEW SERVER STATE（sysadmin なら問題なし）
   影響   : 読み取りのみ。設定やデータは一切変更しません。
 ============================================================================*/
 SET NOCOUNT ON;
+-- sqlcmd など SSMS 以外から実行しても同じ結果になるよう、SSMS と同じ SET オプションにそろえる
+-- (sqlcmd の既定は QUOTED_IDENTIFIER OFF で、FOR XML の .value() などがエラーになるため)
+SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON;
+SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON;
 
 PRINT N'=== 1. バージョン・エディション ===';
 SELECT
@@ -90,3 +94,5 @@ SELECT
     startup_type_desc                        AS [スタートアップ],
     status_desc                              AS [状態]
 FROM sys.dm_server_services;
+IF NOT EXISTS (SELECT 1 FROM sys.dm_server_services)
+    PRINT N'（サービス情報を取得できませんでした。LocalDB や権限不足の場合は空になります。サービス管理ツールで確認してください）';

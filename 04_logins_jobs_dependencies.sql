@@ -8,6 +8,10 @@
   影響   : 読み取りのみ
 ============================================================================*/
 SET NOCOUNT ON;
+-- sqlcmd など SSMS 以外から実行しても同じ結果になるよう、SSMS と同じ SET オプションにそろえる
+-- (sqlcmd の既定は QUOTED_IDENTIFIER OFF で、FOR XML の .value() などがエラーになるため)
+SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON;
+SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON;
 
 PRINT N'=== 1. ログイン（移行先で作り直しが必要） ===';
 SELECT
