@@ -38,17 +38,21 @@ CREATE TABLE #patterns (
     advice    nvarchar(400) NOT NULL
 );
 
+-- パターンは「正規化したコード」に対して照合する（下の #mod 参照）。
+-- 正規化：改行・タブ・( ) , ; [ ] = を空白に置き換え、連続する空白を1つにまとめ、前後に空白を付ける。
+-- これで「text,」「(text)」「[text]」「WITH(NOLOCK)」「行末の text」なども拾える。
+-- 「.」は置き換えないので、st.text のような列参照は text型として拾わない。
 INSERT INTO #patterns (pattern, label, severity, advice) VALUES
- (N'%RAISERROR [0-9]%',          N'旧形式のRAISERROR',     N'高', N'「RAISERROR 50001 ''msg''」形式は2012で廃止済み。RAISERROR(...)かTHROWへ'),
- (N'%SET ROWCOUNT%',             N'SET ROWCOUNT',          N'中', N'INSERT/UPDATE/DELETEへの効果は将来廃止予定。TOP句へ置き換え'),
- (N'% text %',                   N'text型',                N'中', N'非推奨。varchar(max) へ'),
+ (N'% raiserror [0-9]%',         N'旧形式のRAISERROR',     N'高', N'「RAISERROR 50001 ''msg''」形式は2012で廃止済み。RAISERROR(...)かTHROWへ'),
+ (N'% set rowcount %',           N'SET ROWCOUNT',          N'中', N'INSERT/UPDATE/DELETEへの効果は将来廃止予定。TOP句へ置き換え'),
+ (N'% text %',                   N'text型',                N'中', N'非推奨。varchar(max) へ（列名やコメント中の単語 text も拾うので目視確認）'),
  (N'% ntext %',                  N'ntext型',               N'中', N'非推奨。nvarchar(max) へ'),
- (N'% image %',                  N'image型',               N'中', N'非推奨。varbinary(max) へ（誤検知が多いので目視確認）'),
- (N'%READTEXT%',                 N'READTEXT',              N'中', N'非推奨。SUBSTRING へ'),
- (N'%WRITETEXT%',                N'WRITETEXT',             N'中', N'非推奨。.WRITE句付きUPDATEへ'),
- (N'%UPDATETEXT%',               N'UPDATETEXT',            N'中', N'非推奨。.WRITE句付きUPDATEへ'),
- (N'%TEXTPTR%',                  N'TEXTPTR',               N'中', N'非推奨'),
- (N'%FASTFIRSTROW%',             N'FASTFIRSTROW ヒント',    N'高', N'廃止済み。OPTION (FAST n) へ'),
+ (N'% image %',                  N'image型',               N'中', N'非推奨。varbinary(max) へ（列名やコメント中の単語 image も拾うので目視確認）'),
+ (N'% readtext %',               N'READTEXT',              N'中', N'非推奨。SUBSTRING へ'),
+ (N'% writetext %',              N'WRITETEXT',             N'中', N'非推奨。.WRITE句付きUPDATEへ'),
+ (N'% updatetext %',             N'UPDATETEXT',            N'中', N'非推奨。.WRITE句付きUPDATEへ'),
+ (N'% textptr %',                N'TEXTPTR',               N'中', N'非推奨'),
+ (N'%fastfirstrow%',             N'FASTFIRSTROW ヒント',    N'高', N'廃止済み。OPTION (FAST n) へ'),
  (N'%sp_dboption%',              N'sp_dboption',           N'高', N'廃止済み。ALTER DATABASE へ'),
  (N'%sp_addlogin%',              N'sp_addlogin',           N'中', N'非推奨。CREATE LOGIN へ'),
  (N'%sp_adduser%',               N'sp_adduser',            N'中', N'非推奨。CREATE USER へ'),
@@ -64,12 +68,22 @@ INSERT INTO #patterns (pattern, label, severity, advice) VALUES
  (N'%OPENDATASOURCE%',           N'OPENDATASOURCE',        N'低', N'同上'),
  (N'%Microsoft.Jet.OLEDB%',      N'Jetプロバイダ',          N'高', N'64bit環境では使えない。ACE.OLEDB 等へ'),
  (N'%SQLNCLI%',                  N'SQL Native Client',     N'高', N'SQLNCLIは廃止。MSOLEDBSQL へ'),
- (N'%WITH (NOLOCK%',             N'NOLOCKヒント',           N'低', N'移行と直接関係しないが、不整合データの読み取りリスクの棚卸しに'),
- (N'%HOLDLOCK%',                 N'HOLDLOCKヒント',         N'低', N'動作はする。意図の確認を'),
- (N'%COMPUTE BY%',               N'COMPUTE BY',            N'高', N'2012で廃止済み。GROUP BY ROLLUP へ'),
- (N'%DBCC DBREINDEX%',           N'DBCC DBREINDEX',        N'中', N'非推奨。ALTER INDEX REBUILD へ'),
- (N'%DBCC INDEXDEFRAG%',         N'DBCC INDEXDEFRAG',      N'中', N'非推奨。ALTER INDEX REORGANIZE へ'),
- (N'%DBCC SHOWCONTIG%',          N'DBCC SHOWCONTIG',       N'中', N'非推奨。sys.dm_db_index_physical_stats へ');
+ (N'% nolock %',                 N'NOLOCKヒント',           N'低', N'移行と直接関係しないが、不整合データの読み取りリスクの棚卸しに'),
+ (N'% holdlock %',               N'HOLDLOCKヒント',         N'低', N'動作はする。意図の確認を'),
+ (N'% compute % by %',           N'COMPUTE BY',            N'高', N'2012で廃止済み。GROUP BY ROLLUP へ（誤検知があり得るので目視確認）'),
+ (N'% dbcc dbreindex %',         N'DBCC DBREINDEX',        N'中', N'非推奨。ALTER INDEX REBUILD へ'),
+ (N'% dbcc indexdefrag %',       N'DBCC INDEXDEFRAG',      N'中', N'非推奨。ALTER INDEX REORGANIZE へ'),
+ (N'% dbcc showcontig %',        N'DBCC SHOWCONTIG',       N'中', N'非推奨。sys.dm_db_index_physical_stats へ');
+
+-- 正規化したコードの置き場所（照合順序をここで固定するので、DBごとの照合順序の違いに影響されない）
+IF OBJECT_ID('tempdb..#mod') IS NOT NULL DROP TABLE #mod;
+CREATE TABLE #mod (
+    db_name     sysname COLLATE Latin1_General_100_CI_AS,
+    schema_name sysname COLLATE Latin1_General_100_CI_AS,
+    object_name sysname COLLATE Latin1_General_100_CI_AS,
+    object_type nvarchar(60) COLLATE Latin1_General_100_CI_AS,
+    def         nvarchar(max) COLLATE Latin1_General_100_CI_AS
+);
 
 CREATE TABLE #hits (
     db_name     sysname,
@@ -103,16 +117,33 @@ WHILE @@FETCH_STATUS = 0
 BEGIN
     SET @sql = N'
     USE ' + QUOTENAME(@db) + N';
-    INSERT INTO #hits
-    SELECT DB_NAME(), SCHEMA_NAME(o.schema_id), o.name, o.type_desc,
-           p.label, p.severity, p.advice
+    INSERT INTO #mod
+    SELECT CONVERT(sysname, DB_NAME()), CONVERT(sysname, SCHEMA_NAME(o.schema_id)), CONVERT(sysname, o.name),
+           CONVERT(nvarchar(60), o.type_desc),
+           N'' '' + REPLACE(REPLACE(REPLACE(
+               REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+                   CONVERT(nvarchar(max), m.definition) COLLATE Latin1_General_100_BIN2,  -- 置換は BIN2 で（制御文字が無視される照合順序の影響を避ける）
+                   NCHAR(13), N'' ''), NCHAR(10), N'' ''), NCHAR(9), N'' ''),
+                   N''('', N'' ''), N'')'', N'' ''), N'','', N'' ''), N'';'', N'' ''),
+                   N''['', N'' ''), N'']'', N'' ''), N''='', N'' ''),
+               N'' '', NCHAR(17) + NCHAR(18)), NCHAR(18) + NCHAR(17), N''''), NCHAR(17) + NCHAR(18), N'' '')
+           + N'' ''
     FROM sys.sql_modules m
     JOIN sys.objects o ON o.object_id = m.object_id
-    JOIN #patterns p   ON m.definition COLLATE Latin1_General_100_CI_AS
-                          LIKE p.pattern COLLATE Latin1_General_100_CI_AS
-    WHERE o.is_ms_shipped = 0;';
-    -- 照合順序を明示するのは、DBの照合順序と tempdb（一時テーブル）の照合順序が
-    -- 違うと照合順序エラーでそのDBが丸ごとスキップされるため。大文字小文字も区別しない。
+    WHERE o.is_ms_shipped = 0;
+
+    -- 非推奨型のパラメータ（コードの文字列検索ではなくカタログから正確に取る）
+    INSERT INTO #hits
+    SELECT DB_NAME(), SCHEMA_NAME(o.schema_id), o.name + N''('' + p.name + N'')'', o.type_desc,
+           ty.name + N''型のパラメータ'', N''中'',
+           CASE ty.name WHEN N''text'' THEN N''varchar(max) へ'' WHEN N''ntext'' THEN N''nvarchar(max) へ''
+                        ELSE N''varbinary(max) へ'' END
+    FROM sys.parameters p
+    JOIN sys.objects o ON o.object_id = p.object_id
+    JOIN sys.types ty  ON ty.user_type_id = p.user_type_id
+    WHERE ty.name IN (N''text'', N''ntext'', N''image'') AND o.is_ms_shipped = 0;'
+    -- #mod 側の列に照合順序を固定しているので、DBと tempdb の照合順序が違っても照合順序エラーにならない。
+    -- 大文字小文字も区別しない（CI）。
     BEGIN TRY
         EXEC sys.sp_executesql @sql;
     END TRY
@@ -157,6 +188,12 @@ END
 CLOSE col_cur;
 DEALLOCATE col_cur;
 
+-- 正規化したコードとパターンを照合
+INSERT INTO #hits
+SELECT m.db_name, m.schema_name, m.object_name, m.object_type, p.label, p.severity, p.advice
+FROM #mod m
+JOIN #patterns p ON m.def LIKE p.pattern COLLATE Latin1_General_100_CI_AS;
+
 PRINT N'=== 結果（重要度順） ===';
 SELECT
     severity     AS [重要度],
@@ -187,3 +224,4 @@ ELSE
 DROP TABLE #skipped;
 DROP TABLE #hits;
 DROP TABLE #patterns;
+DROP TABLE #mod;
