@@ -39,7 +39,7 @@ $o['02'] = Invoke-Kit '02_database_inventory'
 $o['03'] = Invoke-Kit '03_deprecated_features'
 $o['04'] = Invoke-Kit '04_logins_jobs_dependencies'
 Invoke-Kit '91_drop_test_db' | Out-Null
-$leftover = Invoke-Query "SELECT CASE WHEN DB_ID(N'PrecheckTest') IS NULL AND SUSER_ID(N'precheck_tmp') IS NULL THEN 'clean' ELSE 'left' END"
+$leftover = Invoke-Query "SELECT CASE WHEN DB_ID(N'PrecheckTest') IS NULL AND SUSER_ID(N'precheck_tmp') IS NULL AND NOT EXISTS (SELECT 1 FROM sys.servers WHERE name = N'PRECHECK_LS') AND NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'precheck_role') AND NOT EXISTS (SELECT 1 FROM master.sys.certificates WHERE name = N'precheck_cert') AND NOT EXISTS (SELECT 1 FROM sys.messages WHERE message_id = 250001) THEN 'clean' ELSE 'left' END"
 
 $results = New-Object System.Collections.Generic.List[object]
 function Check([string]$file, [string]$desc, [bool]$ok) {
@@ -85,6 +85,14 @@ Has '03' '|sp_depends|' 'sp_dependsを検出'
 Has '03' '|旧システムテーブル参照|' 'sysobjects参照を検出'
 Has '03' '|NOLOCKヒント|' 'NOLOCKを検出'
 Has '03' '全DBを検査しました（スキップなし）。' '検査できなかったDBなし'
+# 区切り文字が空白でない書き方も拾えること（v0.6）
+Has '03' 'usp_LegacyTypes(@p2)|SQL_STORED_PROCEDURE|ntext型のパラメータ|' 'ntext型のパラメータを検出(カタログから)'
+Has '03' 'usp_LegacyTypes|SQL_STORED_PROCEDURE|text型|' 'text型を検出(Body text, の形)'
+Has '03' 'usp_LegacyTypes|SQL_STORED_PROCEDURE|image型|' 'image型を検出(Pic image) の形)'
+Has '03' 'usp_LegacyTypes|SQL_STORED_PROCEDURE|ntext型|' 'ntext型を検出(AS ntext) の形)'
+Has '03' 'usp_LegacyTypes|SQL_STORED_PROCEDURE|NOLOCKヒント|' 'NOLOCKを検出(WITH(NOLOCK) の形)'
+# 誤検知しないこと
+NotRe '03' '\|usp_ModernOk\|' '誤検知なし(st.text / dm_exec_sql_text / @TextBox / @ImageUrl)'
 # 1. の非推奨カウンタ：行が出るか、取れない環境なら警告が出ること（黙って空はNG）
 $sec = $false; $rows = 0
 foreach ($l in $o['03']) {
@@ -96,12 +104,23 @@ $warned = [bool]($o['03'] | Where-Object { $_.Contains('パフォーマンスカ
 Check '03' '非推奨カウンタ：結果あり、または取得不可の警告' (($rows -gt 0) -or $warned)
 
 # 04
-Has '04' '=== 5. 孤立ユーザー' '最後のセクションまで実行された'
+Has '04' '=== 6. その他' '最後のセクションまで実行された'
+HasRe '04' '^PRECHECK_LS\|.*SQL Native Client' 'リンクサーバーの旧プロバイダ(SQLNCLI)を指摘'
+Has '04' 'ユーザー定義サーバーロール|precheck_role|' 'ユーザー定義サーバーロールを検出'
+Has '04' 'サーバーレベルの権限|precheck_role|GRANT VIEW SERVER STATE|' 'サーバーレベルの権限を検出'
+Has '04' 'リンクサーバーのログイン対応|PRECHECK_LS|' 'リンクサーバーのログイン対応を検出'
+HasRe '04' '^証明書\(master\)\|precheck_cert\|' 'masterの証明書を検出'
+HasRe '04' '^ユーザー定義エラーメッセージ\|250001 ' 'ユーザー定義エラーメッセージを検出'
+Has '04' 'Service Broker|PrecheckTest|' 'Service Brokerを検出'
+if ($o['90'] | Where-Object { $_.Contains('precheck_op: 作成') }) { Has '04' 'Agentのオペレーター|precheck_op|' 'Agentのオペレーターを検出' }
+Has '04' '6. の全項目を確認しました（スキップなし）。' '6. で確認できなかった項目なし'
+NotRe '04' 'Data Collector\\' '誤検知なし(標準のData Collectorパッケージ)'
+NotRe '04' 'MS_SQLEnableSystemAssemblyLoadingKey' '誤検知なし(SQL Server が作る非対称キー)'
 Has '04' 'PrecheckTest|precheck_tmp|SQL_USER|' '孤立ユーザーを検出'
 NotRe '04' '^sa\|SQL_LOGIN\|.*【SQL認証】' 'saを移行指摘に含めない'
 
 # 片付け
-Check '91' 'テストDBとログインが残っていない' ($leftover -eq 'clean')
+Check '91' 'テスト用のDB・ログイン・サーバーオブジェクトが残っていない' ($leftover -eq 'clean')
 
 # 結果
 $ng = @($results | Where-Object { $_.Result -eq 'NG' }).Count
